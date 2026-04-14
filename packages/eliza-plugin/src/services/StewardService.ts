@@ -1,4 +1,5 @@
 import { Service, type IAgentRuntime } from "@elizaos/core";
+import crypto from "node:crypto";
 import {
   StewardClient,
   StewardApiError,
@@ -52,6 +53,18 @@ export class StewardService extends Service {
       return;
     }
 
+    // Auto-bootstrap: when master password is set but tenant credentials
+    // are missing, generate them and provision the tenant on Steward.
+    if (!this.pluginConfig.apiKey || !this.pluginConfig.tenantId) {
+      const bootstrapped = await this.tryBootstrap(runtime);
+      if (!bootstrapped) {
+        if (this.pluginConfig.fallbackLocal) {
+          console.info("[Steward] Falling back to local signing");
+        }
+        return;
+      }
+    }
+
     this.client = new StewardClient({
       baseUrl: this.pluginConfig.apiUrl,
       apiKey: this.pluginConfig.apiKey,
@@ -62,6 +75,11 @@ export class StewardService extends Service {
     try {
       this.agentIdentity = await this.client.getAgent(this.pluginConfig.agentId);
       this._connected = true;
+      // Ensure steward-bridge and compat routes can resolve the correct agent ID
+      process.env.STEWARD_AGENT_ID = this.pluginConfig.agentId;
+      if (this.agentIdentity.walletAddress) {
+        process.env.STEWARD_EVM_ADDRESS = this.agentIdentity.walletAddress;
+      }
       console.info(`[Steward] Connected. Wallet: ${this.agentIdentity.walletAddress}`);
     } catch (err) {
       if (
@@ -80,11 +98,98 @@ export class StewardService extends Service {
     }
   }
 
+  /**
+   * Bootstrap a fresh Steward tenant + agent using only the master password.
+   * Auto-generates tenant ID and API key, persists them to process.env.
+   */
+  private async tryBootstrap(runtime: IAgentRuntime): Promise<boolean> {
+    const masterPassword =
+      process.env.STEWARD_MASTER_PASSWORD?.trim();
+    if (!masterPassword) {
+      console.warn("[Steward] No API key, tenant ID, or master password — cannot bootstrap");
+      return false;
+    }
+
+    const tenantId = `desktop-${crypto.randomUUID().slice(0, 8)}`;
+    const apiKey = `stwd_${crypto.randomBytes(32).toString("hex")}`;
+    const apiKeyHash = crypto.createHash("sha256").update(apiKey).digest("hex");
+    const agentName =
+      (runtime as any).character?.name ?? this.pluginConfig!.agentId;
+
+    console.info(`[Steward] Bootstrapping tenant "${tenantId}"...`);
+
+    // Create tenant
+    try {
+      const tenantRes = await fetch(`${this.pluginConfig!.apiUrl}/tenants`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Api-Key": masterPassword,
+        },
+        body: JSON.stringify({ id: tenantId, name: agentName, apiKeyHash }),
+      });
+      if (!tenantRes.ok) {
+        const body = (await tenantRes.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        if (!body.error?.includes("already exists")) {
+          console.warn(
+            `[Steward] Tenant creation failed (${tenantRes.status}): ${body.error}`,
+          );
+          return false;
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[Steward] Tenant creation error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+
+    // Create agent
+    try {
+      const client = new StewardClient({
+        baseUrl: this.pluginConfig!.apiUrl,
+        apiKey,
+        tenantId,
+      });
+      this.agentIdentity = await client.createWallet(
+        this.pluginConfig!.agentId,
+        agentName,
+      );
+      this.client = client;
+      this._connected = true;
+      console.info(
+        `[Steward] Bootstrapped. Tenant: ${tenantId}, Wallet: ${this.agentIdentity.walletAddress}`,
+      );
+    } catch (err) {
+      console.warn(
+        `[Steward] Agent creation failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+
+    // Persist credentials to process.env so other components pick them up
+    process.env.STEWARD_TENANT_ID = tenantId;
+    process.env.STEWARD_API_KEY = apiKey;
+    process.env.STEWARD_AGENT_ID = this.pluginConfig!.agentId;
+    process.env.STEWARD_EVM_ADDRESS = this.agentIdentity.walletAddresses?.evm ?? this.agentIdentity.walletAddress ?? "";
+    process.env.STEWARD_SOLANA_ADDRESS = this.agentIdentity.walletAddresses?.solana ?? "";
+    this.pluginConfig!.tenantId = tenantId;
+    this.pluginConfig!.apiKey = apiKey;
+
+    return true;
+  }
+
   private async tryAutoRegister(runtime: IAgentRuntime): Promise<void> {
     try {
       const name = (runtime as any).character?.name ?? this.pluginConfig!.agentId;
       this.agentIdentity = await this.client!.createWallet(this.pluginConfig!.agentId, name);
       this._connected = true;
+      process.env.STEWARD_AGENT_ID = this.pluginConfig!.agentId;
+      if (this.agentIdentity.walletAddress) {
+        process.env.STEWARD_EVM_ADDRESS = this.agentIdentity.walletAddress;
+      }
       console.info(`[Steward] Registered new wallet: ${this.agentIdentity.walletAddress}`);
     } catch (regErr) {
       const msg = regErr instanceof Error ? regErr.message : String(regErr);
